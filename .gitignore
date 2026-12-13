@@ -1,0 +1,8 @@
+assets/
+extensions/
+MSVenv/
+build/
+*pycache*/
+!build/apk/minecraft-sync.apk
+*.pickle
+*.json

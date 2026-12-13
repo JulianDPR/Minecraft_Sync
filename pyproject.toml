@@ -1,0 +1,28 @@
+[project]
+name = "minecraft-sync"
+version = "1.0.0"
+dependencies = [
+    "flet==1.0.4",
+    "google-api-python-client==2.201.0",
+    "google-auth==2.62.0",
+    "google-auth-httplib2==0.4.4",
+    "requests",
+    "flet-permission-handler==1.0.4",
+    "flet-open-file",
+]
+[tool.flet.app]
+# Aquí le indicas a Flet qué archivos debe incluir dentro del paquete de Android/Escritorio
+assets_dir = "assets"
+# No meter en el APK el token del PC, el venv ni builds viejos
+exclude = ["token.pickle", "MSVenv", "build", "__pycache__", "extensions"]
+
+# Extensión local: "Abrir con" de Android (como ZArchiver)
+[tool.flet.dev_packages]
+flet-open-file = "extensions/flet-open-file"
+
+# "Acceso a todos los archivos": leer/borrar en Download/MinecraftSync lo que
+# copias con ZArchiver. (READ/WRITE solo aplican en Android 10 o anterior.)
+[tool.flet.android.permission]
+"android.permission.MANAGE_EXTERNAL_STORAGE" = true
+"android.permission.READ_EXTERNAL_STORAGE" = true
+"android.permission.WRITE_EXTERNAL_STORAGE" = true
