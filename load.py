@@ -1,99 +1,80 @@
 import os
-import io
 import shutil
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
-from config import BASE_DIR, ruta_carpeta_local, Nombre_carpeta_local
-from utils import autenticar_google_drive
+from config import ruta_mundos, ruta_temporal, ID_CARPETA_DRIVE
+from utils import autenticar_google_drive, leer_levelname, nombre_seguro
 
 if __name__ == '__main__':
+    os.makedirs(ruta_mundos, exist_ok=True)
+    ruta_descargas = os.path.join(ruta_temporal, 'load')
+    shutil.rmtree(ruta_descargas, ignore_errors=True)
+    os.makedirs(ruta_descargas, exist_ok=True)
+
     creds = autenticar_google_drive()
     service = build('drive', 'v3', credentials=creds)
-    
-    # ID de tu carpeta contenedora principal en Google Drive
-    id_carpeta_padre_drive = '1c9rg4H_wBOYIRgXf09c8tShYLKLmGCXf'
-    
-    # Ruta local donde Minecraft Bedrock espera los mundos, forzando el nombre 'sirius'
-    ruta_temp = os.path.join(BASE_DIR, 'output')
-    os.makedirs(ruta_temp, exist_ok=True)
 
-    print("Buscando la carpeta más reciente en Google Drive...")
-    
-    # Listar carpetas hijas ordenadas de la más nueva a la más antigua
-    query = f"'{id_carpeta_padre_drive}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-    response = service.files().list(
-        q=query,
-        spaces='drive',
-        orderBy='createdTime desc',
-        fields='files(id, name, createdTime)'
-    ).execute()
-    
-    folders = response.get('files', [])
-    
-    if not folders:
-        print("No se encontró ninguna carpeta de respaldo en Google Drive.")
+    # 1. Listar los .mcworld en Drive (el más reciente primero, por si hay duplicados)
+    print("Buscando mundos en Google Drive...")
+    query = f"'{ID_CARPETA_DRIVE}' in parents and name contains '.mcworld' and trashed = false"
+    archivos = service.files().list(
+        q=query, orderBy='createdTime desc', fields='files(id, name, createdTime)'
+    ).execute().get('files', [])
+
+    if not archivos:
+        print("No se encontró ningún .mcworld en Google Drive.")
         exit(1)
-        
-    # La más reciente es la primera de la lista
-    carpeta_reciente = folders[0]
-    print(fodler_msg := f"-> Carpeta más reciente detectada: {carpeta_reciente['name']} (Creada: {carpeta_reciente['createdTime']})")
 
-    # Borrar el resto de carpetas antiguas en Google Drive para limpiar
-    if len(folders) > 1:
-        print("Limpiando carpetas de respaldo antiguas en Google Drive...")
-        for folder_antigua in folders[1:]:
-            print(f"   Eliminando carpeta vieja: {folder_antigua['name']} ({folder_antigua['id']})")
-            try:
-                service.files().delete(fileId=folder_antigua['id']).execute()
-            except Exception as e:
-                print(f"   No se pudo eliminar {folder_antigua['name']}: {e}")
+    # 2. Indexar los mundos locales por su levelname.txt para saber cuál reemplazar
+    mundos_locales = {}
+    for carpeta in os.listdir(ruta_mundos):
+        ruta_mundo = os.path.join(ruta_mundos, carpeta)
+        if os.path.isdir(ruta_mundo):
+            levelname = leer_levelname(ruta_mundo)
+            if levelname is not None:
+                mundos_locales.setdefault(levelname, ruta_mundo)
 
-    # Buscar el archivo .mcworld o .zip dentro de la carpeta más reciente
-    q_files = f"'{carpeta_reciente['id']}' in parents and trashed = false"
-    res_files = service.files().list(q=q_files, fields='files(id, name)').execute()
-    archivos = res_files.get('files', [])
-    
-    archivo_mcworld = None
+    procesados = set()
+    restaurados = 0
     for archivo in archivos:
-        if archivo['name'].endswith('.mcworld') or archivo['name'].endswith('.zip'):
-            archivo_mcworld = archivo
-            break
-            
-    if not archivo_mcworld:
-        print("Error: No se encontró ningún archivo .mcworld dentro de la última carpeta de Drive.")
-        exit(1)
-        
-    print(f"-> Descargando archivo: {archivo_mcworld['name']}...")
-    request = service.files().get_media(fileId=archivo_mcworld['id'])
-    fh = io.BytesIO()
-    downloader = MediaIoBaseDownload(fh, request)
-    
-    done = False
-    while not done:
-        status, done = downloader.next_chunk()
-        
-    ruta_archivo_mcworld = os.path.join(ruta_temp, archivo_mcworld['name'])
-    with open(ruta_archivo_mcworld, 'wb') as f:
-        f.write(fh.getvalue())
+        if archivo['name'] in procesados:
+            print(f"   Omitiendo duplicado más antiguo: {archivo['name']} ({archivo['createdTime']})")
+            continue
+        procesados.add(archivo['name'])
 
-    # CONVERSIÓN: Cambiar la extensión a .zip para que shutil pueda descomprimirlo
-    ruta_archivo_zip = ruta_archivo_mcworld.replace('.mcworld', '.zip')
-    if os.path.exists(ruta_archivo_zip):
-        os.remove(ruta_archivo_zip)
-    os.rename(ruta_archivo_mcworld, ruta_archivo_zip)
+        # 3. Descargar el .mcworld y pasarlo a .zip
+        nombre_base = os.path.splitext(archivo['name'])[0]
+        ruta_zip = os.path.join(ruta_descargas, f'{nombre_seguro(nombre_base)}.zip')
+        print(f"-> Descargando {archivo['name']}...")
+        with open(ruta_zip, 'wb') as fh:
+            downloader = MediaIoBaseDownload(fh, service.files().get_media(fileId=archivo['id']))
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
 
-    # Preparar el directorio local 'sirius' limpio
-    if os.path.exists(ruta_carpeta_local):
-        print(f"Limpiando datos anteriores de la carpeta local '{Nombre_carpeta_local}'...")
-        shutil.rmtree(ruta_carpeta_local)
-    
-    os.makedirs(ruta_carpeta_local, exist_ok=True)
-    
-    print(f"Descomprimiendo el archivo zip en la carpeta '{Nombre_carpeta_local}'...")
-    shutil.unpack_archive(ruta_archivo_zip, ruta_carpeta_local)
-    
-    # Forzar el nombre visible dentro del juego editando levelname.txt
-    ruta_levelname = os.path.join(ruta_carpeta_local, 'levelname.txt')
-    with open(ruta_levelname, 'w', encoding='utf-8') as f:
-        f.write(Nombre_carpeta_local)
-    print(f"-> Archivo levelname.txt sobrescrito con el nombre '{Nombre_carpeta_local}'.")
+        # 4. Descomprimir en la carpeta temporal y leer su levelname.txt
+        ruta_extraida = os.path.splitext(ruta_zip)[0]
+        shutil.unpack_archive(ruta_zip, ruta_extraida, 'zip')
+        levelname = leer_levelname(ruta_extraida)
+        if levelname is None:
+            print(f"   Error: {archivo['name']} no contiene levelname.txt, se omite.")
+            continue
+
+        # 5. Reemplazar el mundo local con el mismo levelname, o crear una carpeta nueva
+        destino = mundos_locales.get(levelname)
+        if destino:
+            print(f"   Reemplazando mundo local '{levelname}' en: {os.path.basename(destino)}")
+            shutil.rmtree(destino)
+        else:
+            base = nombre_seguro(levelname)
+            destino, n = os.path.join(ruta_mundos, base), 2
+            while os.path.exists(destino):
+                destino = os.path.join(ruta_mundos, f'{base} ({n})')
+                n += 1
+            print(f"   Instalando mundo nuevo '{levelname}' en: {os.path.basename(destino)}")
+            mundos_locales[levelname] = destino
+
+        shutil.move(ruta_extraida, destino)
+        restaurados += 1
+
+    print(f"¡Proceso finalizado! Se restauraron {restaurados} mundo(s) desde Google Drive.")
