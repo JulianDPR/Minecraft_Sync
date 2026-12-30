@@ -6,25 +6,17 @@ puente Download/MinecraftSync y Minecraft los importa al abrirlos.
 En Drive se usa un solo archivo por mundo (p. ej. minecraft/worlds/Sirius.mcworld).
 """
 
-import base64
-import hashlib
 import io
-import json
 import os
 import re
-import secrets
 import shutil
 import sys
 import tempfile
 import time
 import unicodedata
 import zipfile
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlencode, urlparse
 
-import requests
 
-from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build, build_from_document
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
@@ -39,7 +31,6 @@ MCWORLD_MIME = "application/octet-stream"
 # Reintentos ante cortes de red (p. ej. Errno 103 "connection abort" en Android)
 RETRIES = 6
 CHUNK_SIZE = 4 * 1024 * 1024
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 # ----------------------------------------------------------------------
@@ -60,24 +51,6 @@ def data_dir():
     )
     os.makedirs(path, exist_ok=True)
     return path
-
-
-def token_path():
-    return os.path.join(data_dir(), "token.json")
-
-
-def find_client_secrets():
-    candidates = [
-        os.path.join(APP_DIR, "assets", "credentials.json"),
-        os.path.join(APP_DIR, "credentials.json"),
-        os.path.join(APP_DIR, "credentials_linux.json"),
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
-    raise FileNotFoundError(
-        "No se encontró credentials.json (se buscó en assets/ y en la raíz)."
-    )
 
 
 def android_bridge_dir():
@@ -102,168 +75,15 @@ def android_bridge_dir():
 
 
 # ----------------------------------------------------------------------
-# Autenticación
+# Autenticación Android
 # ----------------------------------------------------------------------
-def _save_credentials(creds):
-    with open(token_path(), "w") as f:
-        f.write(creds.to_json())
-
-
-def load_saved_credentials():
-    """Devuelve credenciales guardadas (refrescándolas si hace falta) o None."""
-    path = token_path()
-    if not os.path.exists(path):
-        return None
-    try:
-        creds = Credentials.from_authorized_user_file(path, SCOPES)
-    except Exception:
-        return None
-    if not creds.has_scopes(SCOPES):
-        return None  # token viejo con otro alcance: hay que volver a iniciar sesión
-    if creds.valid:
-        return creds
-    if creds.expired and creds.refresh_token:
-        try:
-            creds.refresh(Request())
-            _save_credentials(creds)
-            return creds
-        except Exception:
-            return None
-    return None
-
-
-def forget_credentials():
-    try:
-        os.remove(token_path())
-    except FileNotFoundError:
-        pass
-
-
-class LoginSession:
-    """
-    Inicio de sesión OAuth (cliente "App de escritorio") con PKCE.
-
-    Google redirige a http://127.0.0.1:<puerto>/?code=...  El código se puede
-    obtener de dos formas (la primera que llegue gana):
-      1. wait_for_redirect(): un servidor local dentro de la app recibe la
-         redirección. En Android solo responde cuando la app vuelve al frente,
-         porque el sistema la pausa mientras el navegador está abierto.
-      2. params_from_url(): el usuario pega la dirección 127.0.0.1 que quedó
-         en el navegador.
-    """
-
-    def __init__(self):
-        with open(find_client_secrets(), encoding="utf-8") as f:
-            self.client = json.load(f).get("installed") or {}
-        if not self.client.get("client_secret"):
-            raise RuntimeError(
-                "credentials.json no es de tipo 'App de escritorio' (no tiene "
-                "client_secret). Los clientes OAuth tipo Android no permiten "
-                "este inicio de sesión."
-            )
-
-        # (equivalente a google_auth_oauthlib, que no se usa porque necesita
-        # wsgiref, que no existe en el Python de Android)
-        self.verifier = secrets.token_urlsafe(64)
-        challenge = base64.urlsafe_b64encode(
-            hashlib.sha256(self.verifier.encode()).digest()
-        ).rstrip(b"=").decode()
-        self.state = secrets.token_urlsafe(16)
-        self._captured = {}
-        self._cancelled = False
-        captured = self._captured
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                qs = parse_qs(urlparse(self.path).query)
-                if "code" in qs or "error" in qs:
-                    captured.update({k: v[0] for k, v in qs.items()})
-                    body = "Listo. Ya puedes volver a Minecraft Sync."
-                else:
-                    body = ""
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(f"<h2>{body}</h2>".encode())
-
-            def log_message(self, *args):
-                pass
-
-        self.server = HTTPServer(("127.0.0.1", 0), Handler)
-        self.server.timeout = 1
-        self.redirect_uri = f"http://127.0.0.1:{self.server.server_port}/"
-        self.auth_url = self.client["auth_uri"] + "?" + urlencode({
-            "client_id": self.client["client_id"],
-            "redirect_uri": self.redirect_uri,
-            "response_type": "code",
-            "scope": " ".join(SCOPES),
-            "access_type": "offline",
-            "prompt": "consent",
-            "state": self.state,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        })
-
-    def wait_for_redirect(self, timeout=900):
-        """Bloquea hasta recibir la redirección, cancelar o agotar el tiempo."""
-        deadline = time.time() + timeout
-        try:
-            while not self._captured and not self._cancelled and time.time() < deadline:
-                self.server.handle_request()
-        finally:
-            self.server.server_close()
-        return dict(self._captured) or None
-
-    def cancel(self):
-        self._cancelled = True
-
-    @staticmethod
-    def params_from_url(url):
-        url = (url or "").strip()
-        qs = parse_qs(urlparse(url).query)
-        if "code" not in qs and "error" not in qs:
-            raise ValueError(
-                "Esa dirección no tiene el código de Google. Debe empezar con "
-                "http://127.0.0.1 y contener 'code='."
-            )
-        return {k: v[0] for k, v in qs.items()}
-
-    def code_from_params(self, params):
-        if "error" in params:
-            raise RuntimeError(f"Google rechazó el acceso: {params['error']}")
-        if params.get("state") != self.state:
-            raise ValueError(
-                "Esa dirección es de un intento anterior. Pulsa 'Conectar cuenta' "
-                "otra vez y usa la nueva."
-            )
-        return params["code"]
-
-    def finish(self, code):
-        resp = requests.post(
-            self.client["token_uri"],
-            data={
-                "code": code,
-                "client_id": self.client["client_id"],
-                "client_secret": self.client["client_secret"],
-                "redirect_uri": self.redirect_uri,
-                "grant_type": "authorization_code",
-                "code_verifier": self.verifier,
-            },
-            timeout=30,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"No se pudo obtener el token: {resp.text}")
-        token = resp.json()
-        creds = Credentials(
-            token=token["access_token"],
-            refresh_token=token.get("refresh_token"),
-            token_uri=self.client["token_uri"],
-            client_id=self.client["client_id"],
-            client_secret=self.client["client_secret"],
-            scopes=SCOPES,
-        )
-        _save_credentials(creds)
-        return creds
+def credentials_from_access_token(access_token):
+    """Crea credenciales de Google desde Google Identity Services Android."""
+    if not access_token or not isinstance(access_token, str):
+        raise ValueError("Google no devolvió un token de acceso válido.")
+    # No persistimos este token: es temporal y Google Identity Services puede
+    # emitir otro cuando la app vuelva a solicitar autorización.
+    return Credentials(token=access_token, scopes=SCOPES)
 
 
 def _drive_discovery_doc():
@@ -360,12 +180,29 @@ def _mcworlds_in(service, folder_id):
     ]
 
 
-def get_worlds_folder(service, create=False):
+def list_drive_folders(service, parent_id="root"):
+    """Lista las subcarpetas directas de una carpeta de Google Drive."""
+    return sorted(
+        _list(
+            service,
+            f"'{parent_id}' in parents and mimeType='{FOLDER_MIME}' and trashed=false",
+            fields="id, name, mimeType",
+        ),
+        key=lambda item: item["name"].casefold(),
+    )
+
+
+def get_worlds_folder(service, create=False, folder_id=None):
     """
-    Resuelve minecraft/worlds desde "Mi unidad". Si Drive tiene carpetas
+    Devuelve la carpeta elegida por el usuario o, si no se indicó, resuelve
+    minecraft/worlds desde "Mi unidad".
+    Si Drive tiene carpetas
     duplicadas con el mismo nombre, elige la que ya contiene .mcworld
     (y si ninguna, la más antigua) para que PC y teléfono usen siempre la misma.
     """
+    if folder_id:
+        return folder_id
+
     candidates = ["root"]
     for name in DRIVE_FOLDER_PATH:
         found = []
@@ -430,14 +267,14 @@ def _writable_path(folder, filename):
             candidate = os.path.join(folder, f"{stem} ({n}){ext}")
 
 
-def download_worlds(service, dest_folder, report=print):
+def download_worlds(service, dest_folder, report=print, drive_folder_id=None):
     """
     Baja la versión MÁS RECIENTE de cada mundo a la carpeta puente.
     Si hay duplicados en Drive no se descargan dos veces.
     Devuelve (mensaje, rutas).
     """
-    folder_id = get_worlds_folder(service)
-    path_label = "/".join(DRIVE_FOLDER_PATH)
+    folder_id = get_worlds_folder(service, folder_id=drive_folder_id)
+    path_label = "la carpeta seleccionada" if drive_folder_id else "/".join(DRIVE_FOLDER_PATH)
     if not folder_id:
         raise FileNotFoundError(f"No existe la carpeta '{path_label}' en Drive.")
 
@@ -486,13 +323,13 @@ def _resumable_upload(request, on_progress, max_failures=8):
     return response
 
 
-def upload_mcworld_files(service, paths, report=print):
+def upload_mcworld_files(service, paths, report=print, drive_folder_id=None):
     """
     Sube cada .mcworld REEMPLAZANDO el mundo existente (aunque en Drive se
     llame 'Sirius (1).mcworld' o haya varias copias). Las copias sobrantes
     van a la papelera de Drive (recuperables 30 días).
     """
-    folder_id = get_worlds_folder(service, create=True)
+    folder_id = get_worlds_folder(service, create=not bool(drive_folder_id), folder_id=drive_folder_id)
     groups = _group_by_world(_mcworlds_in(service, folder_id))
     trashed = 0
     for i, path in enumerate(paths, 1):
@@ -607,7 +444,7 @@ def clear_bridge(bridge):
             os.remove(path)
 
 
-def upload_latest_world(service, bridge, world_dir, report=print):
+def upload_latest_world(service, bridge, world_dir, report=print, drive_folder_id=None):
     """
     Comprime `world_dir` como <Nombre>.mcworld, lo sube (reemplazando el de
     Drive) y, SOLO si la subida terminó bien, vacía la carpeta puente.
@@ -617,7 +454,7 @@ def upload_latest_world(service, bridge, world_dir, report=print):
         packed = os.path.join(tmp, name)
         report(f"Comprimiendo {name}...")
         pack_world(world_dir, packed)
-        msg = upload_mcworld_files(service, [packed], report)
+        msg = upload_mcworld_files(service, [packed], report, drive_folder_id)
     report("Subida completa. Limpiando Download/MinecraftSync...")
     clear_bridge(bridge)
     return f"{msg} Se vació {bridge}."

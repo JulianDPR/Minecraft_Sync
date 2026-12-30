@@ -6,19 +6,22 @@ dependencies = [
     "google-api-python-client==2.201.0",
     "google-auth==2.62.0",
     "google-auth-httplib2==0.4.4",
-    "requests",
     "flet-permission-handler==1.0.4",
     "flet-open-file",
+    "flet-google-drive-auth",
 ]
+[tool.flet]
+org = "com.vidnaz"
+product = "Minecraft Sync"
 [tool.flet.app]
 # Aquí le indicas a Flet qué archivos debe incluir dentro del paquete de Android/Escritorio
 assets_dir = "assets"
 # No meter en el APK el token del PC, el venv ni builds viejos
 exclude = ["token.pickle", "MSVenv", "build", "__pycache__", "extensions"]
-
 # Extensión local: "Abrir con" de Android (como ZArchiver)
 [tool.flet.dev_packages]
 flet-open-file = "extensions/flet-open-file"
+flet-google-drive-auth = "extensions/flet-google-drive-auth"
 
 # "Acceso a todos los archivos": leer/borrar en Download/MinecraftSync lo que
 # copias con ZArchiver. (READ/WRITE solo aplican en Android 10 o anterior.)
@@ -26,3 +29,14 @@ flet-open-file = "extensions/flet-open-file"
 "android.permission.MANAGE_EXTERNAL_STORAGE" = true
 "android.permission.READ_EXTERNAL_STORAGE" = true
 "android.permission.WRITE_EXTERNAL_STORAGE" = true
+
+[tool.flet.extensions]
+flet_google_drive_auth = "flet_google_drive_auth.Extension"
+
+[tool.uv.sources]
+flet-google-drive-auth = { path = "extensions/flet-google-drive-auth", editable = true }
+
+[tool.flet.android]
+dependencies = ["flet-google-drive-auth"]
+bundle_id = "com.vidnaz.Minecraft_Sync"
+

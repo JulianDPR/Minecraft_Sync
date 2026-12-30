@@ -1,9 +1,11 @@
 import asyncio
+import json
 import os
 
 import flet as ft
 import flet_permission_handler as fph
 from flet_open_file import OpenFile
+from flet_google_drive_auth import GoogleDriveAuth
 
 import drive_service as ds
 
@@ -16,17 +18,27 @@ def main(page: ft.Page):
     page.spacing = 12
     page.scroll = ft.ScrollMode.AUTO
 
-    state = {"service": None, "busy": False, "login": None}
+    folder_config_path = os.path.join(ds.data_dir(), "drive_folder.json")
+    try:
+        with open(folder_config_path, encoding="utf-8") as f:
+            saved_folder = json.load(f)
+    except (OSError, ValueError):
+        saved_folder = {}
+
+    state = {
+        "service": None, "busy": False,
+        "drive_folder_id": saved_folder.get("id"),
+        "drive_folder_name": saved_folder.get("name", "Minecraft/Worlds (predeterminada)"),
+    }
     bridge = ds.android_bridge_dir()
 
     file_picker = ft.FilePicker()
-    url_launcher = ft.UrlLauncher()
-    clipboard = ft.Clipboard()
+    google_auth = GoogleDriveAuth()
     permissions = fph.PermissionHandler()
     wakelock = ft.Wakelock()
     opener = OpenFile()
     page.services.extend(
-        [file_picker, url_launcher, clipboard, permissions, wakelock, opener]
+        [file_picker, wakelock, opener, permissions, google_auth]
     )
 
     # ------------------------------------------------------------------
@@ -49,7 +61,7 @@ def main(page: ft.Page):
     def set_busy(value):
         state["busy"] = value
         for b in (connect_button, logout_button, download_button,
-                  upload_latest_button, upload_button):
+                  upload_latest_button, upload_button, drive_folder_button):
             b.disabled = value
         page.update()
 
@@ -59,6 +71,7 @@ def main(page: ft.Page):
         drive_status.value = "Cuenta conectada" if connected else "Cuenta no conectada"
         drive_status.color = ft.Colors.GREEN if connected else ft.Colors.GREY_600
         connect_button.visible = not connected
+        connect_button.disabled = connected
         logout_button.visible = connected
         page.update()
 
@@ -91,6 +104,73 @@ def main(page: ft.Page):
             return False
         return True
 
+    def save_drive_folder(folder_id, folder_name):
+        state["drive_folder_id"] = folder_id
+        state["drive_folder_name"] = folder_name
+        with open(folder_config_path, "w", encoding="utf-8") as f:
+            json.dump({"id": folder_id, "name": folder_name}, f, ensure_ascii=False)
+        drive_folder_label.value = f"Carpeta elegida: {folder_name}"
+        page.update()
+
+    async def choose_drive_folder(e):
+        if not require_service() or not await refresh_drive_access():
+            return
+        picker_state = {"stack": [{"id": "root", "name": "Mi unidad"}]}
+        folder_dialog = ft.AlertDialog(modal=True, title=ft.Text("Seleccionar carpeta de Google Drive"))
+
+        async def render_folder_list():
+            current = picker_state["stack"][-1]
+            try:
+                folders = await asyncio.to_thread(
+                    ds.list_drive_folders, state["service"], current["id"]
+                )
+            except Exception as ex:
+                set_status(f"No se pudieron listar las carpetas: {ex}")
+                folders = []
+
+            controls = [
+                ft.Text(" / ".join(x["name"] for x in picker_state["stack"]),
+                        size=12, color=ft.Colors.GREY_700),
+                ft.Button("Usar esta carpeta", icon=ft.Icons.CHECK,
+                          on_click=select_current_folder),
+            ]
+            if len(picker_state["stack"]) > 1:
+                controls.append(ft.TextButton("← Carpeta anterior", on_click=go_parent))
+            if folders:
+                controls.extend(
+                    ft.TextButton(f"📁 {item['name']}  ›",
+                                  on_click=lambda ev, folder=item: page.run_task(enter_folder, folder))
+                    for item in folders
+                )
+            else:
+                controls.append(ft.Text("No hay subcarpetas en esta ubicación.",
+                                        color=ft.Colors.GREY_600))
+            folder_dialog.content = ft.Container(
+                width=440, height=420,
+                content=ft.Column(controls, scroll=ft.ScrollMode.AUTO, spacing=6),
+            )
+            page.update()
+
+        async def enter_folder(folder):
+            picker_state["stack"].append({"id": folder["id"], "name": folder["name"]})
+            await render_folder_list()
+
+        async def go_parent(e):
+            if len(picker_state["stack"]) > 1:
+                picker_state["stack"].pop()
+            await render_folder_list()
+
+        def select_current_folder(e):
+            current = picker_state["stack"][-1]
+            path = " / ".join(x["name"] for x in picker_state["stack"])
+            save_drive_folder(current["id"], path)
+            page.pop_dialog()
+            set_status(f"Carpeta de Drive seleccionada: {path}")
+
+        folder_dialog.actions = [ft.TextButton("Cancelar", on_click=lambda ev: page.pop_dialog())]
+        page.show_dialog(folder_dialog)
+        await render_folder_list()
+
     def card(title, icon, controls):
         return ft.Card(
             elevation=1,
@@ -111,133 +191,42 @@ def main(page: ft.Page):
         )
 
     # ------------------------------------------------------------------
-    # Google Drive
+    # Google Drive: autorización nativa de Android
     # ------------------------------------------------------------------
-    # Panel que se muestra mientras se inicia sesión
-    url_field = ft.TextField(
-        label="Dirección 127.0.0.1 copiada del navegador",
-        dense=True, multiline=False,
-    )
-    login_panel = ft.Column(
-        visible=False,
-        spacing=8,
-        controls=[
-            ft.Text(
-                "1. Inicia sesión en Chrome y acepta el permiso de Drive.\n"
-                "2. Cuando la página se quede cargando, vuelve a esta app: "
-                "normalmente se conecta sola.\n"
-                "3. Si no, en Chrome toca la barra de direcciones, copia la "
-                "dirección (empieza con http://127.0.0.1) y pulsa 'Pegar'.",
-                size=13, color=ft.Colors.GREY_700,
-            ),
-            url_field,
-            ft.Row(
-                [
-                    ft.Button("Pegar", icon=ft.Icons.CONTENT_PASTE,
-                              on_click=lambda e: page.run_task(paste_and_continue)),
-                    ft.OutlinedButton("Continuar",
-                                      on_click=lambda e: page.run_task(continue_with_url)),
-                    ft.TextButton("Cancelar", on_click=lambda e: cancel_login()),
-                ],
-                wrap=True,
-            ),
-        ],
-    )
-
-    def end_login_ui():
-        login_panel.visible = False
-        connect_button.disabled = False
-        progress.visible = False
-        page.update()
-
-    def cancel_login():
-        session, state["login"] = state["login"], None
-        if session:
-            session.cancel()
-        end_login_ui()
-        set_status("Inicio de sesión cancelado.")
-
-    async def complete_login(session, params):
-        """Lo llaman tanto el servidor local como el botón 'Pegar'."""
-        if state["login"] is not session:
-            return  # ya se completó por la otra vía
-        try:
-            code = session.code_from_params(params)
-        except Exception as ex:
-            set_status(f"Error: {ex}")
-            return
-        state["login"] = None
-        session.cancel()
-        set_status("Obteniendo acceso a Drive...", True)
-        try:
-            creds = await asyncio.to_thread(session.finish, code)
-            set_connected(await asyncio.to_thread(ds.build_service, creds))
-            set_status("Google Drive conectado. Credenciales guardadas en el dispositivo.")
-        except Exception as ex:
-            set_status(f"Error al conectar: {ex}")
-        finally:
-            url_field.value = ""
-            end_login_ui()
-
-    async def wait_for_redirect(session):
-        params = await asyncio.to_thread(session.wait_for_redirect)
-        if params:
-            await complete_login(session, params)
-        elif state["login"] is session:
-            state["login"] = None
-            end_login_ui()
-            set_status("Se agotó el tiempo para iniciar sesión. Inténtalo de nuevo.")
-
-    async def continue_with_url():
-        session = state["login"]
-        if not session:
-            set_status("Primero pulsa 'Conectar cuenta'.")
-            return
-        try:
-            params = ds.LoginSession.params_from_url(url_field.value)
-        except ValueError as ex:
-            set_status(str(ex))
-            return
-        await complete_login(session, params)
-
-    async def paste_and_continue():
-        url_field.value = (await clipboard.get()) or ""
-        page.update()
-        await continue_with_url()
-
     async def connect_drive(e):
-        creds = await asyncio.to_thread(ds.load_saved_credentials)
-        if creds:
-            set_connected(await asyncio.to_thread(ds.build_service, creds))
-            set_status("Sesión restaurada.")
+        if state["busy"]:
             return
-        try:
-            session = ds.LoginSession()
-        except Exception as ex:
-            set_status(f"Error: {ex}")
-            return
-        if state["login"]:
-            state["login"].cancel()
-        state["login"] = session
         connect_button.disabled = True
-        login_panel.visible = True
-        set_status("Esperando el inicio de sesión en el navegador...", True)
-        page.run_task(wait_for_redirect, session)
-        # Chrome normal (no pestaña interna) para poder copiar la dirección
-        await url_launcher.launch_url(
-            session.auth_url, mode=ft.LaunchMode.EXTERNAL_APPLICATION
-        )
+        set_status("Solicitando autorización nativa de Google...", True)
+        try:
+            access_token = await google_auth.authorize()
+            creds = ds.credentials_from_access_token(access_token)
+            service = await asyncio.to_thread(ds.build_service, creds)
+            set_connected(service)
+            set_status("Google Drive conectado.")
+        except Exception as ex:
+            set_connected(None)
+            set_status(f"No se pudo conectar con Google Drive: {ex}")
+        finally:
+            progress.visible = False
+            connect_button.disabled = state["service"] is not None
+            page.update()
 
     async def logout(e):
-        ds.forget_credentials()
         set_connected(None)
-        set_status("Sesión cerrada y credenciales borradas.")
+        set_status("Cuenta desconectada del dispositivo.")
 
-    async def try_auto_login():
-        creds = await asyncio.to_thread(ds.load_saved_credentials)
-        if creds:
-            set_connected(await asyncio.to_thread(ds.build_service, creds))
-            set_status("Sesión restaurada.")
+    async def refresh_drive_access():
+        """Renueva el token Android antes de cada operación con Drive."""
+        try:
+            access_token = await google_auth.authorize()
+            creds = ds.credentials_from_access_token(access_token)
+            state["service"] = await asyncio.to_thread(ds.build_service, creds)
+            return True
+        except Exception as ex:
+            set_connected(None)
+            set_status(f"La autorización de Google expiró o falló: {ex}")
+            return False
 
     # ------------------------------------------------------------------
     # Permiso "Acceso a todos los archivos"
@@ -328,11 +317,11 @@ def main(page: ft.Page):
     # Bajar
     # ------------------------------------------------------------------
     async def download(e):
-        if not require_service():
+        if not require_service() or not await refresh_drive_access():
             return
         result = await run_job(
             "Descargando...", ds.download_worlds,
-            state["service"], bridge, report_from_thread,
+            state["service"], bridge, report_from_thread, state["drive_folder_id"],
         )
         if result:
             set_status(result[0] + " Pulsa 'Abrir en Minecraft'.")
@@ -343,6 +332,8 @@ def main(page: ft.Page):
     # ------------------------------------------------------------------
     async def upload_latest(e):
         if not require_service() or state["busy"]:
+            return
+        if not await refresh_drive_access():
             return
         if not await ensure_files_access():
             return
@@ -369,6 +360,7 @@ def main(page: ft.Page):
             msg = await run_job(
                 "Preparando...", ds.upload_latest_world,
                 state["service"], bridge, world, report_from_thread,
+                state["drive_folder_id"],
             )
             if msg:
                 set_status(msg)
@@ -393,7 +385,7 @@ def main(page: ft.Page):
     # Subir un .mcworld elegido a mano (opcional)
     # ------------------------------------------------------------------
     async def upload_exported(e):
-        if not require_service():
+        if not require_service() or not await refresh_drive_access():
             return
         files = await file_picker.pick_files(
             dialog_title="Elige los .mcworld",
@@ -406,7 +398,7 @@ def main(page: ft.Page):
             return
         msg = await run_job(
             "Subiendo...", ds.upload_mcworld_files,
-            state["service"], paths, report_from_thread,
+            state["service"], paths, report_from_thread, state["drive_folder_id"],
         )
         if msg:
             set_status(msg)
@@ -435,12 +427,21 @@ def main(page: ft.Page):
         "Dar acceso a archivos", icon=ft.Icons.FOLDER_SHARED,
         on_click=request_files_access, visible=False,
     )
+    drive_folder_label = ft.Text(
+        f"Carpeta elegida: {state['drive_folder_name']}",
+        size=13, color=ft.Colors.GREY_700,
+    )
+    drive_folder_button = ft.OutlinedButton(
+        "Elegir carpeta de Google Drive", icon=ft.Icons.FOLDER_OPEN,
+        on_click=choose_drive_folder,
+    )
 
     page.add(
         ft.Text("Minecraft Sync", size=28, weight=ft.FontWeight.BOLD),
         ft.Text("Mundos de Drive a Minecraft, sin root", color=ft.Colors.GREY_600),
         card("Google Drive", ft.Icons.CLOUD_OUTLINED,
-             [drive_status, connect_button, login_panel, logout_button]),
+             [drive_status, connect_button, logout_button,
+              drive_folder_label, drive_folder_button]),
         card(
             "Mundos", ft.Icons.PUBLIC,
             [
@@ -473,7 +474,6 @@ def main(page: ft.Page):
     )
 
     page.run_task(refresh_bridge)
-    page.run_task(try_auto_login)
 
 
 if __name__ == "__main__":
