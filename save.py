@@ -2,15 +2,20 @@ import os
 import shutil
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from config import ruta_mundos, ruta_temporal, ID_CARPETA_DRIVE
-from utils import autenticar_google_drive, leer_levelname, nombre_seguro, nombre_unico
+from config import ruta_temporal
+from utils import autenticar_google_drive, leer_levelname, nombre_seguro, nombre_unico, seleccionar_ubicaciones
 
 if __name__ == '__main__':
+    # 1. Seleccionar las ubicaciones antes de utilizarlas.
+    creds = autenticar_google_drive()
+    service = build('drive', 'v3', credentials=creds)
+    ruta_mundos, ID_CARPETA_DRIVE = seleccionar_ubicaciones(service)
+
     if not os.path.isdir(ruta_mundos):
         print(f"Error: No existe la carpeta de mundos: {ruta_mundos}")
         exit(1)
 
-    # 1. Empaquetar cada mundo local como <levelname>.mcworld en la carpeta temporal
+    # 2. Empaquetar cada mundo local como <levelname>.mcworld en la carpeta temporal
     ruta_salida = os.path.join(ruta_temporal, 'save')
     shutil.rmtree(ruta_salida, ignore_errors=True)
     os.makedirs(ruta_salida, exist_ok=True)
@@ -39,10 +44,7 @@ if __name__ == '__main__':
         print("No se encontró ningún mundo para respaldar.")
         exit(1)
 
-    # 2. Subir los nuevos .mcworld a Google Drive
-    creds = autenticar_google_drive()
-    service = build('drive', 'v3', credentials=creds)
-
+    # 3. Subir los nuevos .mcworld a Google Drive
     query = f"'{ID_CARPETA_DRIVE}' in parents and name contains '.mcworld' and trashed = false"
     archivos_antiguos = service.files().list(q=query, fields='files(id, name)').execute().get('files', [])
 
@@ -56,7 +58,7 @@ if __name__ == '__main__':
             fields='id'
         ).execute()
 
-    # 3. Eliminar los respaldos anteriores (solo después de subir todo, para no perder datos si algo falla)
+    # 4. Eliminar los respaldos anteriores (solo después de subir todo, para no perder datos si algo falla)
     for archivo in archivos_antiguos:
         print(f"   -> Eliminando respaldo viejo de Drive: {archivo['name']} ({archivo['id']})")
         try:

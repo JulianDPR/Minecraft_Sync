@@ -2,17 +2,18 @@ import os
 import shutil
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
-from config import ruta_mundos, ruta_temporal, ID_CARPETA_DRIVE
-from utils import autenticar_google_drive, leer_levelname, nombre_seguro
+from config import ruta_temporal
+from utils import autenticar_google_drive, leer_levelname, nombre_seguro, seleccionar_ubicaciones
 
 if __name__ == '__main__':
-    os.makedirs(ruta_mundos, exist_ok=True)
     ruta_descargas = os.path.join(ruta_temporal, 'load')
     shutil.rmtree(ruta_descargas, ignore_errors=True)
     os.makedirs(ruta_descargas, exist_ok=True)
 
     creds = autenticar_google_drive()
     service = build('drive', 'v3', credentials=creds)
+    ruta_mundos, ID_CARPETA_DRIVE = seleccionar_ubicaciones(service)
+    os.makedirs(ruta_mundos, exist_ok=True)
 
     # 1. Listar los .mcworld en Drive (el más reciente primero, por si hay duplicados)
     print("Buscando mundos en Google Drive...")
